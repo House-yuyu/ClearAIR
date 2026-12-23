@@ -1,4 +1,4 @@
-"""Restormer-style building blocks for ClearAIR with BF16-safe reductions."""
+"""Restormer-style building blocks for ClearAIR."""
 
 from __future__ import annotations
 
