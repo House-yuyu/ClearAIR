@@ -129,10 +129,27 @@ restoration. Pass `--no-dummy-aux` when using the released checkpoint with the r
 ```bash
 clearair-infer \
   --no-dummy-aux \
-  --checkpoint checkpoints/clearair.pth \
+  --checkpoint checkpoints/AIO-3D.pth \
   --input /path/to/degraded_images \
   --output outputs/restored \
   --device cuda
+```
+
+
+## Evaluation
+
+Install the evaluation dependency (`pip install -e ".[evaluation]"`) and run whole-image evaluation (`TableMean_5Col` reports the 5-column average in Tables 2 and 3):
+
+```bash
+# Three-task (BSD68 sigma=15/25/50, Rain100L, SOTS-Outdoor)
+clearair-eval --no-dummy-aux --adair-protocol \
+  --checkpoint checkpoints/AIO-3D.pth \
+  --data-root /path/to/AiOIR --degradations denoise dehaze derain
+
+# Five-task (+ GoPro, LOLv1)
+clearair-eval --no-dummy-aux --adair-protocol \
+  --checkpoint checkpoints/AIO-5D.pth \
+  --data-root /path/to/AiOIR --degradations denoise dehaze derain deblur lowlight
 ```
 
 
@@ -148,8 +165,6 @@ clearair-infer \
 
 All three models run under `torch.inference_mode()` and stay outside the ClearAIR module state dict. Their
 outputs are cloned at the frozen/trainable boundary so the small ClearAIR adapters can backpropagate safely.
-The verified one-iteration command, outputs, environment, and weight checksums are recorded in
-[`docs/REAL_AUX_SMOKE.md`](docs/REAL_AUX_SMOKE.md).
 
 
 ## License

@@ -109,7 +109,7 @@ def parse_args():
     p.add_argument("--sam2-config", default="configs/sam2.1/sam2.1_hiera_t.yaml")
     p.add_argument("--sam2-points-per-batch", type=int, default=16)
     p.add_argument("--sam2-points-per-crop", type=int, default=4)
-    p.add_argument("--sam2-pred-iou-thresh", type=float, default=0.70)
+    p.add_argument("--sam2-pred-iou-thresh", type=float, default=0.50)
     p.add_argument("--daclip-checkpoint", default="pretrained/daclip/daclip_ViT-B-32.pt")
     p.add_argument("--seed", type=int, default=3407)
     return p.parse_args()
