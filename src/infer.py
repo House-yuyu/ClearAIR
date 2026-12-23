@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import fields
 from pathlib import Path
 
 import torch
@@ -35,7 +36,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--sam2-config", default="configs/sam2.1/sam2.1_hiera_t.yaml")
     parser.add_argument("--sam2-points-per-batch", type=int, default=16)
     parser.add_argument("--sam2-points-per-crop", type=int, default=4)
-    parser.add_argument("--sam2-pred-iou-thresh", type=float, default=0.70)
+    parser.add_argument("--sam2-pred-iou-thresh", type=float, default=0.50)
     parser.add_argument("--daclip-checkpoint", default="pretrained/daclip/daclip_ViT-B-32.pt")
     return parser.parse_args()
 
@@ -62,21 +63,26 @@ def pad_to_multiple(image: torch.Tensor, multiple: int = 8) -> tuple[torch.Tenso
 
 def load_model(args: argparse.Namespace, device: torch.device) -> ClearAIR:
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    state_dict = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
-    model = ClearAIR(
-        ClearAIRConfig(
-            dummy_auxiliaries=args.dummy_aux,
-            auxiliary_device=args.aux_device or str(device),
-            deqa_model_path=args.deqa_model,
-            deqa_load_in_4bit=args.deqa_4bit,
-            sam2_model_path=args.sam2_model,
-            sam2_config=args.sam2_config,
-            sam2_points_per_batch=args.sam2_points_per_batch,
-            sam2_points_per_crop=args.sam2_points_per_crop,
-            sam2_pred_iou_thresh=args.sam2_pred_iou_thresh,
-            daclip_checkpoint_path=args.daclip_checkpoint,
-        )
-    ).to(device)
+    saved_cfg = checkpoint.get("cfg", {}) if isinstance(checkpoint, dict) else {}
+    valid_fields = {field.name for field in fields(ClearAIRConfig)}
+    cfg_kwargs = {k: v for k, v in saved_cfg.items() if k in valid_fields}
+    cfg_kwargs.update(
+        dummy_auxiliaries=args.dummy_aux,
+        auxiliary_device=args.aux_device or str(device),
+        deqa_model_path=args.deqa_model,
+        deqa_load_in_4bit=args.deqa_4bit,
+        sam2_model_path=args.sam2_model,
+        sam2_config=args.sam2_config,
+        sam2_points_per_batch=args.sam2_points_per_batch,
+        sam2_points_per_crop=args.sam2_points_per_crop,
+        sam2_pred_iou_thresh=args.sam2_pred_iou_thresh,
+        daclip_checkpoint_path=args.daclip_checkpoint,
+    )
+    if isinstance(checkpoint, dict):
+        state_dict = checkpoint.get("model") or checkpoint.get("ema") or checkpoint
+    else:
+        state_dict = checkpoint
+    model = ClearAIR(ClearAIRConfig(**cfg_kwargs)).to(device)
     model.load_state_dict(state_dict, strict=True)
     return model.eval()
 
@@ -95,8 +101,12 @@ def main() -> None:
     for path in paths:
         image = TF.to_tensor(Image.open(path).convert("RGB")).unsqueeze(0).to(device)
         image, (height, width) = pad_to_multiple(image)
-        with torch.inference_mode():
-            restored = model(image).clamp(0, 1)[..., :height, :width]
+        if device.type == "cuda":
+            with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                restored = model(image).float().clamp(0, 1)[..., :height, :width]
+        else:
+            with torch.inference_mode():
+                restored = model(image).float().clamp(0, 1)[..., :height, :width]
 
         target = output_dir / f"{path.stem}.png"
         TF.to_pil_image(restored.squeeze(0).cpu()).save(target)

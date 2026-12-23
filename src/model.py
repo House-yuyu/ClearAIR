@@ -1,12 +1,16 @@
+"""Main ClearAIR model with frozen real or dummy auxiliary priors."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Tuple
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
+from .auxiliary import MLLMIQA, SemanticGuidanceUnit, TaskIdentifier
 from .blocks import (
     Downsample,
     OverlapPatchEmbed,
@@ -18,15 +22,11 @@ from .modules import (
     DegradationPromptGenerator,
     IQAAdapter,
     QualityGuidanceModule,
-    SemanticCrossAttention,
-    mask_average_pool,
+    TransposedSemanticCrossAttention,
+    mask_average_pool_v2,
 )
-from .auxiliary import MLLMIQA, SemanticGuidanceUnit, TaskIdentifier
 
 
-# ---------------------------------------------------------------------------
-# Config
-# ---------------------------------------------------------------------------
 @dataclass
 class ClearAIRConfig:
     in_channels: int = 3
@@ -34,21 +34,23 @@ class ClearAIRConfig:
     base_dim: int = 48
     num_blocks: List[int] = field(default_factory=lambda: [3, 5, 6, 8])
     num_heads: List[int] = field(default_factory=lambda: [1, 2, 4, 8])
+    num_refinement_blocks: int = 4
     ffn_expansion: float = 2.66
     bias: bool = False
 
-    # auxiliary networks
+    # Auxiliary dimensions & conditioning
     iqa_hidden_dim: int = 4096
-    iqa_out_dim: int = 256
+    iqa_mid_dim: int = 128
+    prompt_dim: int = 192
     fc_dim: int = 512
     fd_dim: int = 512
-    num_deg_prompts: int = 5
-
-    # SGU
+    num_deg_prompts: int = 16
+    num_content_tokens: int = 8
     num_masks: int = 16
     mask_dropout: float = 0.2
+    grad_checkpoint_highres: bool = False
 
-    # whether auxiliaries are wired to real frozen models or use dummy stand-ins
+    # Auxiliary backend settings
     dummy_auxiliaries: bool = True
     auxiliary_device: str = "cuda"
     deqa_model_path: str = "pretrained/DeQA-Score-Mix3"
@@ -57,13 +59,10 @@ class ClearAIRConfig:
     sam2_config: str = "configs/sam2.1/sam2.1_hiera_t.yaml"
     sam2_points_per_batch: int = 16
     sam2_points_per_crop: int = 4
-    sam2_pred_iou_thresh: float = 0.70
+    sam2_pred_iou_thresh: float = 0.50
     daclip_checkpoint_path: str = "pretrained/daclip/daclip_ViT-B-32.pt"
 
 
-# ---------------------------------------------------------------------------
-# A single U-Net level with embedded conditioning.
-# ---------------------------------------------------------------------------
 class ConditionedLevel(nn.Module):
     def __init__(
         self,
@@ -73,37 +72,31 @@ class ConditionedLevel(nn.Module):
         prompt_dim: int,
         fq_dim: int,
         fc_dim: int,
+        num_content_tokens: int = 8,
         ffn_expansion: float = 2.66,
         bias: bool = False,
-        # Three heads keep the paper's 48/96/192/384 channel widths
-        # compatible with CUDA fused attention (head dims 16/32/64).
-        sca_heads: int = 3,
-        dam_heads: int = 4,
     ):
         super().__init__()
-        # split PTBs in half around the single conditioning unit
         first = num_blocks // 2
         second = num_blocks - first
 
         self.pre_blocks = nn.ModuleList(
             [PromptTransformerBlock(dim, num_heads, ffn_expansion, bias) for _ in range(first)]
         )
-        # conditioning units
         self.qgm = QualityGuidanceModule(dim, fq_dim)
-        self.sca = SemanticCrossAttention(dim, num_heads=sca_heads, bias=bias)
+        self.sem_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
+        self.sca = TransposedSemanticCrossAttention(dim, num_heads=num_heads, bias=bias)
         self.dam = DegradationAwareModule(
-            dim, prompt_dim=prompt_dim, fc_dim=fc_dim,
-            num_heads=dam_heads, bias=bias,
+            dim,
+            prompt_dim=prompt_dim,
+            fc_dim=fc_dim,
+            num_heads=num_heads,
+            num_content_tokens=num_content_tokens,
+            bias=bias,
         )
-
         self.post_blocks = nn.ModuleList(
             [PromptTransformerBlock(dim, num_heads, ffn_expansion, bias) for _ in range(second)]
         )
-
-        # adapter that matches the semantic feature channel count to `dim`
-        # (SGU's MAP returns features in the level's own dim, so this is identity
-        #  if shallow features were lifted to `dim` already)
-        self.sem_proj = nn.Conv2d(dim, dim, kernel_size=1, bias=False)
 
     def forward(
         self,
@@ -115,220 +108,214 @@ class ConditionedLevel(nn.Module):
     ) -> torch.Tensor:
         for blk in self.pre_blocks:
             x = blk(x)
-
         x = self.qgm(x, f_q)
         x = self.sca(x, self.sem_proj(f_sem))
         x = self.dam(x, f_c, f_p)
-
         for blk in self.post_blocks:
             x = blk(x)
         return x
 
 
-# ---------------------------------------------------------------------------
-# ClearAIR
-# ---------------------------------------------------------------------------
 class ClearAIR(nn.Module):
+    """ClearAIR restoration network with frozen real or dummy auxiliaries."""
+
     def __init__(self, cfg: ClearAIRConfig | None = None):
         super().__init__()
-        cfg = cfg or ClearAIRConfig()
-        self.cfg = cfg
+        self.cfg = cfg or ClearAIRConfig()
+        cfg = self.cfg
 
         dim = cfg.base_dim
-        num_blocks = cfg.num_blocks
-        num_heads = cfg.num_heads
-        bias = cfg.bias
+        nb = cfg.num_blocks
+        nh = cfg.num_heads
         ffn = cfg.ffn_expansion
+        bias = cfg.bias
+        prompt_dim = cfg.prompt_dim
 
-        # ---- frozen auxiliary networks ---------------------------------
-        real_aux = None
+        # Keep frozen auxiliaries outside nn.Module parameter tree so
+        # state_dict() only contains trainable restoration weights (633 keys).
+        object.__setattr__(self, "_online_aux", None)
+        object.__setattr__(self, "_dummy_aux", None)
         if not cfg.dummy_auxiliaries:
-            from .real_auxiliary import build_real_auxiliaries
+            self.attach_online_auxiliaries(cfg.auxiliary_device)
+        else:
+            dummy_bundle = (
+                MLLMIQA(hidden_dim=cfg.iqa_hidden_dim, out_dim=cfg.iqa_hidden_dim, dummy=True),
+                SemanticGuidanceUnit(num_masks=cfg.num_masks, mask_dropout=0.0, dummy=True),
+                TaskIdentifier(embed_dim=cfg.fc_dim, dummy=True),
+            )
+            object.__setattr__(self, "_dummy_aux", dummy_bundle)
 
-            real_aux = build_real_auxiliaries(cfg)
-
-        self.iqa = MLLMIQA(
-            hidden_dim=cfg.iqa_hidden_dim,
-            out_dim=cfg.iqa_out_dim,
-            dummy=cfg.dummy_auxiliaries,
-            mllm=None if real_aux is None else real_aux.deqa,
+        # ---- Prior adapters ------------------------------------------------
+        self.iqa_adapter = IQAAdapter(
+            in_dim=cfg.iqa_hidden_dim, mid_dim=cfg.iqa_mid_dim, out_dim=prompt_dim
         )
-        self.sgu = SemanticGuidanceUnit(
-            num_masks=cfg.num_masks,
-            mask_dropout=cfg.mask_dropout,
-            dummy=cfg.dummy_auxiliaries,
-            sam2=None if real_aux is None else real_aux.sam2,
-        )
-        self.task_id = TaskIdentifier(
-            embed_dim=cfg.fc_dim,
-            dummy=cfg.dummy_auxiliaries,
-            da_clip=None if real_aux is None else real_aux.daclip,
-        )
-
-        # ---- IQA adapter (Eq. 3) and degradation prompt (Eq. 10) -------
-        self.iqa_adapter = IQAAdapter(cfg.iqa_out_dim, dim * 4)
-        # F_q is fed into every level; we project it to per-level dims:
         self.fq_per_level = nn.ModuleList(
-            [nn.Linear(dim * 4, dim * (2 ** i)) for i in range(4)]
+            [nn.Linear(prompt_dim, dim * (2 ** i)) for i in range(4)]
         )
-
-        prompt_dim = dim * 4  # shared prompt dimension
         self.deg_prompt_gen = DegradationPromptGenerator(
             fd_dim=cfg.fd_dim,
             num_prompts=cfg.num_deg_prompts,
             prompt_dim=prompt_dim,
         )
 
-        # ---- shallow extraction (Fig. 2: Extraction) -------------------
+        # ---- Shallow extraction --------------------------------------------
         self.patch_embed = OverlapPatchEmbed(cfg.in_channels, dim, bias=bias)
 
-        # ---- encoder levels --------------------------------------------
+        # ---- Encoder -------------------------------------------------------
         self.enc1 = ConditionedLevel(
-            dim, num_blocks[0], num_heads[0],
-            prompt_dim=prompt_dim, fq_dim=dim, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim, nb[0], nh[0], prompt_dim, dim, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
         self.down1 = Downsample(dim)
 
         self.enc2 = ConditionedLevel(
-            dim * 2, num_blocks[1], num_heads[1],
-            prompt_dim=prompt_dim, fq_dim=dim * 2, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 2, nb[1], nh[1], prompt_dim, dim * 2, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
         self.down2 = Downsample(dim * 2)
 
         self.enc3 = ConditionedLevel(
-            dim * 4, num_blocks[2], num_heads[2],
-            prompt_dim=prompt_dim, fq_dim=dim * 4, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 4, nb[2], nh[2], prompt_dim, dim * 4, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
         self.down3 = Downsample(dim * 4)
 
         self.bottleneck = ConditionedLevel(
-            dim * 8, num_blocks[3], num_heads[3],
-            prompt_dim=prompt_dim, fq_dim=dim * 8, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 8, nb[3], nh[3], prompt_dim, dim * 8, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
 
-        # ---- decoder levels --------------------------------------------
+        # ---- Decoder -------------------------------------------------------
         self.up3 = Upsample(dim * 8)
         self.reduce3 = nn.Conv2d(dim * 8, dim * 4, 1, bias=bias)
         self.dec3 = ConditionedLevel(
-            dim * 4, num_blocks[2], num_heads[2],
-            prompt_dim=prompt_dim, fq_dim=dim * 4, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 4, nb[2], nh[2], prompt_dim, dim * 4, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
 
         self.up2 = Upsample(dim * 4)
         self.reduce2 = nn.Conv2d(dim * 4, dim * 2, 1, bias=bias)
         self.dec2 = ConditionedLevel(
-            dim * 2, num_blocks[1], num_heads[1],
-            prompt_dim=prompt_dim, fq_dim=dim * 2, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 2, nb[1], nh[1], prompt_dim, dim * 2, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
 
         self.up1 = Upsample(dim * 2)
         self.dec1 = ConditionedLevel(
-            dim * 2, num_blocks[0], num_heads[0],   # paper keeps 2*dim at level-1 of decoder
-            prompt_dim=prompt_dim, fq_dim=dim * 2, fc_dim=cfg.fc_dim,
-            ffn_expansion=ffn, bias=bias,
+            dim * 2, nb[0], nh[0], prompt_dim, dim * 2, cfg.fc_dim,
+            cfg.num_content_tokens, ffn, bias,
         )
 
-        # final refinement
+        # ---- Refinement & reconstruction ----------------------------------
         self.refine = nn.Sequential(
-            *[PromptTransformerBlock(dim * 2, num_heads[0], ffn, bias)
-              for _ in range(num_blocks[0])]
+            *[
+                PromptTransformerBlock(dim * 2, nh[0], ffn, bias)
+                for _ in range(cfg.num_refinement_blocks)
+            ]
         )
-
-        # ---- reconstruction (Fig. 2: Reconstruction) -------------------
         self.output = nn.Conv2d(
             dim * 2, cfg.out_channels, kernel_size=3, stride=1, padding=1, bias=bias
         )
 
-    # ---------------------------------------------------------------------
-    # Helpers
-    # ---------------------------------------------------------------------
-    def _resize_masks(self, masks: torch.Tensor, h: int, w: int) -> torch.Tensor:
-        """Nearest-neighbour resize to (h, w), keeping binary semantics."""
-        return torch.nn.functional.interpolate(masks, size=(h, w), mode="nearest")
+    def attach_online_auxiliaries(self, device: str | None = None) -> None:
+        """Load the frozen real DeQA, SAM2, and DA-CLIP backends."""
+        from .real_auxiliary import build_real_auxiliaries
 
-    def _semantic_features(
+        if device is not None:
+            self.cfg.auxiliary_device = str(device)
+        aux_bundle = build_real_auxiliaries(self.cfg)
+        object.__setattr__(self, "_online_aux", aux_bundle)
+
+    @torch.no_grad()
+    def extract_priors(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
+        """Extract priors using real frozen auxiliaries or lightweight dummy proxies."""
+        aux = getattr(self, "_online_aux", None)
+        if aux is not None:
+            prompt = (
+                "USER: How would you rate the quality of this image?\n"
+                "<|image|>\nASSISTANT: The quality of the image is"
+            )
+            q = aux.deqa(x, prompt).clone().to(device=x.device, dtype=x.dtype)
+            fc, fd = aux.daclip(x)
+            fc = fc.clone().to(device=x.device, dtype=x.dtype)
+            fd = fd.clone().to(device=x.device, dtype=x.dtype)
+            masks = aux.sam2(x, num_masks=self.cfg.num_masks).clone().to(
+                device=x.device, dtype=torch.float32
+            )
+            return {"q": q, "fc": fc, "fd": fd, "masks": masks}
+
+        dummy = getattr(self, "_dummy_aux", None)
+        if dummy is None:
+            raise RuntimeError("No priors supplied and no auxiliary backend is initialized.")
+        iqa, sgu, task_id = dummy
+        iqa.to(x.device)
+        sgu.to(x.device)
+        task_id.to(x.device)
+        x_f32 = x.float()
+        q = iqa(x_f32).to(device=x.device, dtype=x.dtype)
+        fc, fd = task_id(x_f32)
+        fc = fc.to(device=x.device, dtype=x.dtype)
+        fd = fd.to(device=x.device, dtype=x.dtype)
+        masks = sgu(x_f32).to(device=x.device, dtype=torch.float32)
+        return {"q": q, "fc": fc, "fd": fd, "masks": masks}
+
+    def _semantic_features(self, feats: torch.Tensor, masks: torch.Tensor) -> torch.Tensor:
+        _, _, h, w = feats.shape
+        if masks.shape[-2:] != (h, w):
+            masks_resized = F.interpolate(masks, size=(h, w), mode="nearest")
+        else:
+            masks_resized = masks
+        return mask_average_pool_v2(
+            feats,
+            masks_resized,
+            mask_dropout=self.cfg.mask_dropout,
+            training=self.training,
+        )
+
+    def forward(
         self,
-        feats: torch.Tensor,
-        masks: torch.Tensor,
+        x: torch.Tensor,
+        priors: Optional[Dict[str, torch.Tensor]] = None,
     ) -> torch.Tensor:
-        b, c, h, w = feats.shape
-        masks_resized = self._resize_masks(masks, h, w)
-        return mask_average_pool(feats, masks_resized)
+        if priors is None:
+            priors = self.extract_priors(x)
 
-    # ---------------------------------------------------------------------
-    # Forward
-    # ---------------------------------------------------------------------
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # 1) frozen priors -------------------------------------------------
-        q = self.iqa(x)                                       # (B, iqa_out_dim)
-        masks = self.sgu(x)                                   # (B, Nm, H, W)
-        f_c, f_d = self.task_id(x)                            # (B, 512), (B, 512)
+        q = priors["q"].to(device=x.device, dtype=x.dtype)
+        fc = priors["fc"].to(device=x.device, dtype=x.dtype)
+        fd = priors["fd"].to(device=x.device, dtype=x.dtype)
+        masks = priors["masks"].to(device=x.device)
 
-        # 2) project priors to per-level conditioning ---------------------
-        f_q_root = self.iqa_adapter(q)                        # (B, dim*4)
-        f_q_levels = [proj(f_q_root) for proj in self.fq_per_level]  # 4 tensors
-        f_p = self.deg_prompt_gen(f_d)                        # (B, prompt_dim)
+        f_q_root = self.iqa_adapter(q)
+        f_q_levels = [proj(f_q_root) for proj in self.fq_per_level]
+        f_p = self.deg_prompt_gen(fd)
 
-        # 3) shallow extraction -------------------------------------------
-        x0 = self.patch_embed(x)                              # (B, dim, H, W)
+        x0 = self.patch_embed(x)
+        use_ckpt = self.cfg.grad_checkpoint_highres and self.training and torch.is_grad_enabled()
 
-        # 4) encoder -------------------------------------------------------
-        e1 = self.enc1(
-            x0, f_q_levels[0],
-            self._semantic_features(x0, masks),
-            f_c, f_p,
-        )
+        sem1 = self._semantic_features(x0, masks)
+        if use_ckpt:
+            e1 = checkpoint(self.enc1, x0, f_q_levels[0], sem1, fc, f_p, use_reentrant=False)
+        else:
+            e1 = self.enc1(x0, f_q_levels[0], sem1, fc, f_p)
         e2_in = self.down1(e1)
-        e2 = self.enc2(
-            e2_in, f_q_levels[1],
-            self._semantic_features(e2_in, masks),
-            f_c, f_p,
-        )
+        e2 = self.enc2(e2_in, f_q_levels[1], self._semantic_features(e2_in, masks), fc, f_p)
         e3_in = self.down2(e2)
-        e3 = self.enc3(
-            e3_in, f_q_levels[2],
-            self._semantic_features(e3_in, masks),
-            f_c, f_p,
-        )
+        e3 = self.enc3(e3_in, f_q_levels[2], self._semantic_features(e3_in, masks), fc, f_p)
         b_in = self.down3(e3)
-        b_out = self.bottleneck(
-            b_in, f_q_levels[3],
-            self._semantic_features(b_in, masks),
-            f_c, f_p,
-        )
+        b_out = self.bottleneck(b_in, f_q_levels[3], self._semantic_features(b_in, masks), fc, f_p)
 
-        # 5) decoder + skip connections -----------------------------------
-        d3 = self.up3(b_out)
-        d3 = self.reduce3(torch.cat([d3, e3], dim=1))
-        d3 = self.dec3(
-            d3, f_q_levels[2],
-            self._semantic_features(d3, masks),
-            f_c, f_p,
-        )
+        d3 = self.reduce3(torch.cat([self.up3(b_out), e3], dim=1))
+        d3 = self.dec3(d3, f_q_levels[2], self._semantic_features(d3, masks), fc, f_p)
 
-        d2 = self.up2(d3)
-        d2 = self.reduce2(torch.cat([d2, e2], dim=1))
-        d2 = self.dec2(
-            d2, f_q_levels[1],
-            self._semantic_features(d2, masks),
-            f_c, f_p,
-        )
+        d2 = self.reduce2(torch.cat([self.up2(d3), e2], dim=1))
+        d2 = self.dec2(d2, f_q_levels[1], self._semantic_features(d2, masks), fc, f_p)
 
-        d1 = self.up1(d2)
-        d1 = torch.cat([d1, e1], dim=1)                       # 2*dim channels
-        d1 = self.dec1(
-            d1, f_q_levels[1],
-            self._semantic_features(d1, masks),
-            f_c, f_p,
-        )
-
-        # 6) refinement and reconstruction --------------------------------
-        out = self.refine(d1)
-        residual = self.output(out)
-        return x + residual                                   # global skip
+        d1 = torch.cat([self.up1(d2), e1], dim=1)
+        sem_d1 = self._semantic_features(d1, masks)
+        if use_ckpt:
+            d1 = checkpoint(self.dec1, d1, f_q_levels[1], sem_d1, fc, f_p, use_reentrant=False)
+            out = checkpoint(self.refine, d1, use_reentrant=False)
+        else:
+            d1 = self.dec1(d1, f_q_levels[1], sem_d1, fc, f_p)
+            out = self.refine(d1)
+        return x + self.output(out)

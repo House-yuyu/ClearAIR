@@ -1,13 +1,4 @@
-"""
-Restormer-style building blocks used as the backbone of ClearAIR.
-
-Reference:
-- Zamir et al., "Restormer: Efficient Transformer for High-Resolution Image
-  Restoration", CVPR 2022.
-- ClearAIR's Prompt Transformer Block (PTB) reuses the same MDTA + GDFN
-  structure; conditioning is injected by external modules (QGM/SCA/DAM)
-  defined in `modules.py`.
-"""
+"""Restormer-style building blocks for ClearAIR with BF16-safe reductions."""
 
 from __future__ import annotations
 
@@ -16,11 +7,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-# ---------------------------------------------------------------------------
-# Normalization
-# ---------------------------------------------------------------------------
 class LayerNorm2d(nn.Module):
-    """BiasFree LayerNorm over channel dim for (B, C, H, W) tensors."""
+    """BiasFree LayerNorm over channel dim for (B, C, H, W) tensors.
+
+    Computes mean and variance in FP32 to avoid precision loss under BF16
+    autocast on large spatial feature maps.
+    """
 
     def __init__(self, num_channels: int, bias: bool = False, eps: float = 1e-6):
         super().__init__()
@@ -29,63 +21,73 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mu = x.mean(dim=1, keepdim=True)
-        var = x.var(dim=1, keepdim=True, unbiased=False)
-        x = (x - mu) / torch.sqrt(var + self.eps)
-        x = x * self.weight.view(1, -1, 1, 1)
+        orig_dtype = x.dtype
+        xf = x.float()
+        mu = xf.mean(dim=1, keepdim=True)
+        var = xf.var(dim=1, keepdim=True, unbiased=False)
+        out = (xf - mu) * torch.rsqrt(var + self.eps)
+        out = out.to(orig_dtype) * self.weight.view(1, -1, 1, 1)
         if self.bias is not None:
-            x = x + self.bias.view(1, -1, 1, 1)
-        return x
+            out = out + self.bias.view(1, -1, 1, 1)
+        return out
 
 
-# ---------------------------------------------------------------------------
-# Multi-Dconv Head Transposed Attention (MDTA)
-# ---------------------------------------------------------------------------
 class MDTA(nn.Module):
+    """Multi-Dconv Head Transposed Attention (O(C^2 HW), resolution-invariant)."""
+
     def __init__(self, dim: int, num_heads: int, bias: bool = False):
         super().__init__()
+        assert dim % num_heads == 0
         self.num_heads = num_heads
         self.temperature = nn.Parameter(torch.ones(num_heads, 1, 1))
 
         self.qkv = nn.Conv2d(dim, dim * 3, kernel_size=1, bias=bias)
         self.qkv_dwconv = nn.Conv2d(
-            dim * 3, dim * 3, kernel_size=3, stride=1, padding=1,
-            groups=dim * 3, bias=bias,
+            dim * 3,
+            dim * 3,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=dim * 3,
+            bias=bias,
         )
         self.proj = nn.Conv2d(dim, dim, kernel_size=1, bias=bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
+        orig_dtype = x.dtype
         qkv = self.qkv_dwconv(self.qkv(x))
         q, k, v = qkv.chunk(3, dim=1)
 
-        # rearrange to (B, heads, head_dim, H*W)
-        q = q.reshape(b, self.num_heads, c // self.num_heads, h * w)
-        k = k.reshape(b, self.num_heads, c // self.num_heads, h * w)
-        v = v.reshape(b, self.num_heads, c // self.num_heads, h * w)
+        head_dim = c // self.num_heads
+        q = q.reshape(b, self.num_heads, head_dim, h * w).float()
+        k = k.reshape(b, self.num_heads, head_dim, h * w).float()
+        v = v.reshape(b, self.num_heads, head_dim, h * w).float()
 
-        q = F.normalize(q, dim=-1)
-        k = F.normalize(k, dim=-1)
+        q = F.normalize(q, dim=-1, eps=1e-6)
+        k = F.normalize(k, dim=-1, eps=1e-6)
 
-        attn = (q @ k.transpose(-2, -1)) * self.temperature
+        attn = (q @ k.transpose(-2, -1)) * self.temperature.float()
         attn = attn.softmax(dim=-1)
-        out = attn @ v
-
-        out = out.reshape(b, c, h, w)
+        out = (attn @ v).to(orig_dtype).reshape(b, c, h, w)
         return self.proj(out)
 
 
-# ---------------------------------------------------------------------------
-# Gated-Dconv Feed-Forward Network (GDFN)
-# ---------------------------------------------------------------------------
 class GDFN(nn.Module):
+    """Gated-Dconv Feed-Forward Network."""
+
     def __init__(self, dim: int, ffn_expansion: float = 2.66, bias: bool = False):
         super().__init__()
         hidden = int(dim * ffn_expansion)
         self.project_in = nn.Conv2d(dim, hidden * 2, kernel_size=1, bias=bias)
         self.dwconv = nn.Conv2d(
-            hidden * 2, hidden * 2, kernel_size=3, stride=1, padding=1,
-            groups=hidden * 2, bias=bias,
+            hidden * 2,
+            hidden * 2,
+            kernel_size=3,
+            stride=1,
+            padding=1,
+            groups=hidden * 2,
+            bias=bias,
         )
         self.project_out = nn.Conv2d(hidden, dim, kernel_size=1, bias=bias)
 
@@ -96,11 +98,8 @@ class GDFN(nn.Module):
         return self.project_out(x)
 
 
-# ---------------------------------------------------------------------------
-# Prompt Transformer Block (PTB) — pre-norm Restormer block
-# ---------------------------------------------------------------------------
 class PromptTransformerBlock(nn.Module):
-    """A single PTB. Conditioning is applied externally via QGM/SCA/DAM."""
+    """Pre-norm Restormer block."""
 
     def __init__(
         self,
@@ -121,9 +120,6 @@ class PromptTransformerBlock(nn.Module):
         return x
 
 
-# ---------------------------------------------------------------------------
-# Patch (down/up)-sampling for the U-shaped backbone
-# ---------------------------------------------------------------------------
 class Downsample(nn.Module):
     def __init__(self, dim: int):
         super().__init__()
@@ -148,12 +144,7 @@ class Upsample(nn.Module):
         return self.body(x)
 
 
-# ---------------------------------------------------------------------------
-# Initial / final shallow convs (Extraction & Reconstruction in Fig. 2)
-# ---------------------------------------------------------------------------
 class OverlapPatchEmbed(nn.Module):
-    """Initial 3x3 conv to extract shallow features (Fig. 2: Extraction)."""
-
     def __init__(self, in_channels: int = 3, embed_dim: int = 48, bias: bool = False):
         super().__init__()
         self.proj = nn.Conv2d(

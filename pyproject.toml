@@ -28,10 +28,14 @@ real-aux = [
     "sentencepiece>=0.2",
     "transformers==4.46.3",
 ]
+evaluation = [
+    "scikit-image>=0.20",
+]
 
 [project.scripts]
 clearair-train = "clearair.train:main"
 clearair-infer = "clearair.infer:main"
+clearair-eval = "clearair.evaluate:main"
 
 [tool.setuptools]
 packages = ["clearair"]

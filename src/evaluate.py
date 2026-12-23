@@ -1,8 +1,7 @@
 """Evaluate a ClearAIR checkpoint on the paper's AiOIR test layout.
 
-The script reports the same reference metrics used in Tables 2 and 3:
-RGB PSNR and SSIM, grouped by benchmark.  Denoising inputs are synthesized
-with Gaussian noise at sigma 15, 25, and 50, matching the paper protocol.
+Reports RGB PSNR and SSIM grouped by benchmark plus the exact 5-column
+equal-weighted table mean used in Tables 2 and 3.
 """
 
 from __future__ import annotations
@@ -18,8 +17,12 @@ from typing import Iterable
 import numpy as np
 import torch
 import torch.nn.functional as F
+from PIL import Image
 
 from clearair import AiOIRDataset, ClearAIR, ClearAIRConfig
+
+_THREE_TASK_COLS = ("SOTS-Outdoor", "Rain100L", "bsd68_sigma15", "bsd68_sigma25", "bsd68_sigma50")
+_FIVE_TASK_COLS = ("SOTS-Outdoor", "Rain100L", "bsd68_sigma25", "GoPro", "LOLv1")
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,6 +48,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--deqa-4bit", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--sam2-model", default=None)
     parser.add_argument("--sam2-config", default=None)
+    parser.add_argument("--sam2-pred-iou-thresh", type=float, default=None)
     parser.add_argument("--daclip-checkpoint", default=None)
     parser.add_argument("--tile-size", type=int, default=256)
     parser.add_argument("--tile-overlap", type=int, default=32)
@@ -54,8 +58,9 @@ def parse_args() -> argparse.Namespace:
         "--adair-protocol",
         action="store_true",
         help=(
-            "Match official AdaIR three-task testing: full BSD68 at sigma 15/25/50, Rain100L, "
-            "and SOTS-Outdoor; centered 16-multiple crop and direct full-image inference."
+            "Match official AdaIR testing: BSD68 at sigma 15/25/50, Rain100L, SOTS-Outdoor "
+            "(plus GoPro/LOLv1 when deblur/lowlight are passed); centered 16-multiple crop "
+            "and direct full-image single-forward inference."
         ),
     )
     parser.add_argument(
@@ -73,6 +78,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--crop-border", type=int, default=0)
     parser.add_argument("--y-channel", action="store_true", help="Use luminance instead of RGB metrics.")
+    parser.add_argument(
+        "--save-dir",
+        default=None,
+        help="Optional directory to save restored RGB PNG outputs grouped by dataset.",
+    )
     parser.add_argument("--output-json", default=None)
     return parser.parse_args()
 
@@ -98,9 +108,14 @@ def _load_model(args: argparse.Namespace, device: torch.device) -> ClearAIR:
             cfg_kwargs[name] = value
     if args.deqa_4bit is not None:
         cfg_kwargs["deqa_load_in_4bit"] = args.deqa_4bit
+    if args.sam2_pred_iou_thresh is not None:
+        cfg_kwargs["sam2_pred_iou_thresh"] = args.sam2_pred_iou_thresh
 
     model = ClearAIR(ClearAIRConfig(**cfg_kwargs)).to(device)
-    state_dict = checkpoint["model"] if isinstance(checkpoint, dict) and "model" in checkpoint else checkpoint
+    if isinstance(checkpoint, dict):
+        state_dict = checkpoint.get("model") or checkpoint.get("ema") or checkpoint
+    else:
+        state_dict = checkpoint
     model.load_state_dict(state_dict, strict=True)
     return model.eval()
 
@@ -114,26 +129,38 @@ def _positions(length: int, tile: int, stride: int) -> list[int]:
     return values
 
 
+def _forward(model: ClearAIR, image: torch.Tensor) -> torch.Tensor:
+    if image.is_cuda:
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+            return model(image).float()
+    return model(image).float()
+
+
 @torch.inference_mode()
 def infer_tiled(model: ClearAIR, image: torch.Tensor, tile_size: int, overlap: int) -> torch.Tensor:
-    """Run tiled inference and average overlapping predictions."""
+    """Run whole-image (tile_size=0) or tiled inference."""
     if tile_size == 0:
-        return model(image)
+        _, _, height, width = image.shape
+        pad_h = (-height) % 8
+        pad_w = (-width) % 8
+        if pad_h or pad_w:
+            image = F.pad(image, (0, pad_w, 0, pad_h), mode="replicate")
+        return _forward(model, image)[..., :height, :width]
     if tile_size <= 0:
         raise ValueError("tile-size must be non-negative")
     if not 0 <= overlap < tile_size:
         raise ValueError("tile-overlap must satisfy 0 <= overlap < tile-size")
     _, _, height, width = image.shape
     stride = tile_size - overlap
-    output = torch.zeros_like(image)
-    weights = torch.zeros_like(image)
+    output = torch.zeros_like(image, dtype=torch.float32)
+    weights = torch.zeros_like(image, dtype=torch.float32)
     for top in _positions(height, tile_size, stride):
         for left in _positions(width, tile_size, stride):
             tile = image[..., top:min(top + tile_size, height), left:min(left + tile_size, width)]
             tile_h, tile_w = tile.shape[-2:]
             if tile_h != tile_size or tile_w != tile_size:
                 tile = F.pad(tile, (0, tile_size - tile_w, 0, tile_size - tile_h), mode="replicate")
-            restored = model(tile)[..., :tile_h, :tile_w]
+            restored = _forward(model, tile)[..., :tile_h, :tile_w]
             output[..., top:top + tile_h, left:left + tile_w] += restored
             weights[..., top:top + tile_h, left:left + tile_w] += 1
     return output / weights.clamp_min(1)
@@ -146,28 +173,37 @@ def _metric_arrays(pred: torch.Tensor, target: torch.Tensor, crop_border: int, y
         pred = pred[..., crop_border:-crop_border, crop_border:-crop_border]
         target = target[..., crop_border:-crop_border, crop_border:-crop_border]
     if y_channel:
-        # ITU-R BT.601, the convention used by common restoration metrics.
         weights = pred.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
         pred = (pred * weights).sum(dim=1, keepdim=True)
         target = (target * weights).sum(dim=1, keepdim=True)
-    return pred.clamp(0, 1), target.clamp(0, 1)
+    return pred.float().clamp(0, 1), target.float().clamp(0, 1)
+
+
+def _metrics_rgb(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, float]:
+    try:
+        from skimage.metrics import peak_signal_noise_ratio, structural_similarity
+    except ImportError as exc:  # pragma: no cover - depends on optional eval extra
+        raise RuntimeError("Evaluation metrics require scikit-image; install `pip install -e '.[evaluation]'`.") from exc
+    pred_np = pred.squeeze(0).permute(1, 2, 0).cpu().numpy().astype(np.float32)
+    target_np = target.squeeze(0).permute(1, 2, 0).cpu().numpy().astype(np.float32)
+    if pred_np.shape[2] == 1:
+        pred_np, target_np = pred_np[..., 0], target_np[..., 0]
+        channel_axis = None
+    else:
+        channel_axis = -1
+    psnr_val = float(peak_signal_noise_ratio(target_np, pred_np, data_range=1.0))
+    ssim_val = float(structural_similarity(target_np, pred_np, data_range=1.0, channel_axis=channel_axis))
+    return psnr_val, ssim_val
 
 
 def psnr(pred: torch.Tensor, target: torch.Tensor) -> float:
-    mse = (pred - target).pow(2).mean().item()
-    return 99.0 if mse <= 1e-12 else 10.0 * math.log10(1.0 / mse)
+    p, _ = _metrics_rgb(pred, target)
+    return p
 
 
 def ssim(pred: torch.Tensor, target: torch.Tensor) -> float:
-    try:
-        from skimage.metrics import structural_similarity
-    except ImportError as exc:  # pragma: no cover - depends on optional eval extra
-        raise RuntimeError("SSIM requires scikit-image; install `pip install -e '.[evaluation]'`.") from exc
-    pred_np = pred.squeeze(0).permute(1, 2, 0).cpu().numpy()
-    target_np = target.squeeze(0).permute(1, 2, 0).cpu().numpy()
-    if pred_np.shape[2] == 1:
-        pred_np, target_np = pred_np[..., 0], target_np[..., 0]
-    return float(structural_similarity(target_np, pred_np, data_range=1.0, channel_axis=-1 if pred_np.ndim == 3 else None))
+    _, s = _metrics_rgb(pred, target)
+    return s
 
 
 def _evaluate_group(
@@ -180,6 +216,8 @@ def _evaluate_group(
     y_channel: bool,
     sample_ratio: float,
     max_samples: int | None,
+    save_dir: Path | None = None,
+    sigma: int | None = None,
 ) -> list[dict]:
     if not 0 < sample_ratio <= 1:
         raise ValueError("sample-ratio must satisfy 0 < ratio <= 1")
@@ -191,9 +229,11 @@ def _evaluate_group(
     if sample_count == len(dataset):
         indices = range(len(dataset))
     else:
-        # Evenly-spaced indices make the lightweight validation deterministic
-        # and cover the benchmark rather than taking a filename-ordered prefix.
         indices = [index * len(dataset) // sample_count for index in range(sample_count)]
+
+    stems = [(s.input_path or s.target_path).stem for s in dataset.samples]
+    has_unique_stems = len(stems) == len(set(stems))
+    used_filenames: dict[Path, set[str]] = defaultdict(set)
 
     rows: list[dict] = []
     for position, index in enumerate(indices, start=1):
@@ -202,14 +242,27 @@ def _evaluate_group(
         gt = sample["gt"].unsqueeze(0).to(device)
         pred = infer_tiled(model, lq, tile_size, tile_overlap)
         pred, gt = _metric_arrays(pred, gt, crop_border, y_channel)
-        rows.append(
-            {
-                "dataset": sample["dataset"],
-                "degradation": sample["deg"],
-                "psnr": psnr(pred, gt),
-                "ssim": ssim(pred, gt),
-            }
-        )
+        psnr_val, ssim_val = _metrics_rgb(pred, gt)
+        row = {
+            "dataset": sample["dataset"],
+            "degradation": sample["deg"],
+            "psnr": psnr_val,
+            "ssim": ssim_val,
+        }
+        if save_dir is not None:
+            group_dir_name = f"{sample['dataset']}_sigma{sigma}" if sigma is not None else sample["dataset"]
+            out_dir = save_dir / group_dir_name
+            out_dir.mkdir(parents=True, exist_ok=True)
+            sample_meta = dataset.samples[index]
+            src_path = sample_meta.input_path or sample_meta.target_path
+            filename = f"{src_path.stem}.png" if has_unique_stems else f"{src_path.parent.name}__{src_path.stem}.png"
+            if filename in used_filenames[out_dir]:
+                filename = f"{index:04d}_{src_path.stem}.png"
+            used_filenames[out_dir].add(filename)
+            rgb_np = pred.squeeze(0).permute(1, 2, 0).mul(255.0).round().to(torch.uint8).cpu().numpy()
+            Image.fromarray(rgb_np).save(out_dir / filename)
+            row["filename"] = filename
+        rows.append(row)
         if position % 25 == 0 or position == sample_count:
             print(f"[eval] {sample['dataset']}: {position}/{sample_count} (from {len(dataset)})")
     return rows
@@ -223,14 +276,30 @@ def _summarize(rows: Iterable[dict]) -> dict:
     for name, values in sorted(grouped.items()):
         result[name] = {
             "count": len(values),
-            "psnr": sum(row["psnr"] for row in values) / len(values),
-            "ssim": sum(row["ssim"] for row in values) / len(values),
+            "psnr": math.fsum(row["psnr"] for row in values) / len(values),
+            "ssim": math.fsum(row["ssim"] for row in values) / len(values),
         }
-    if rows := [row for values in grouped.values() for row in values]:
-        result["Average"] = {
-            "count": len(rows),
-            "psnr": sum(row["psnr"] for row in rows) / len(rows),
-            "ssim": sum(row["ssim"] for row in rows) / len(rows),
+    if all(col in result for col in _FIVE_TASK_COLS):
+        cols = _FIVE_TASK_COLS
+        result["TableMean_5Col"] = {
+            "count": sum(result[col]["count"] for col in cols),
+            "psnr": math.fsum(result[col]["psnr"] for col in cols) / 5.0,
+            "ssim": math.fsum(result[col]["ssim"] for col in cols) / 5.0,
+            "columns": list(cols),
+        }
+    elif all(col in result for col in _THREE_TASK_COLS) and "GoPro" not in result and "LOLv1" not in result:
+        cols = _THREE_TASK_COLS
+        result["TableMean_5Col"] = {
+            "count": sum(result[col]["count"] for col in cols),
+            "psnr": math.fsum(result[col]["psnr"] for col in cols) / 5.0,
+            "ssim": math.fsum(result[col]["ssim"] for col in cols) / 5.0,
+            "columns": list(cols),
+        }
+    if all_rows := [row for values in grouped.values() for row in values]:
+        result["Average_ImageWeighted"] = {
+            "count": len(all_rows),
+            "psnr": math.fsum(row["psnr"] for row in all_rows) / len(all_rows),
+            "ssim": math.fsum(row["ssim"] for row in all_rows) / len(all_rows),
         }
     return result
 
@@ -244,7 +313,20 @@ def main() -> None:
             raise ValueError("AdaIR protocol uses RGB metrics without border cropping.")
         if set(args.noise_sigmas) != {15, 25, 50}:
             raise ValueError("AdaIR protocol requires noise sigmas 15, 25, and 50.")
-        args.dataset_names = ["bsd68", "SOTS-Outdoor", "Rain100L"]
+        if args.dataset_names is None:
+            deg_set = {d.lower() for d in args.degradations}
+            names = []
+            if "denoise" in deg_set:
+                names.append("bsd68")
+            if "dehaze" in deg_set:
+                names.append("SOTS-Outdoor")
+            if "derain" in deg_set:
+                names.append("Rain100L")
+            if "deblur" in deg_set:
+                names.append("GoPro")
+            if "lowlight" in deg_set or "enhance" in deg_set:
+                names.append("LOLv1")
+            args.dataset_names = names
         args.seed = 0
         args.tile_size = 0
         args.tile_overlap = 0
@@ -258,6 +340,10 @@ def main() -> None:
         if args.dataset_names is not None
         else None
     )
+
+    save_dir = Path(args.save_dir) if args.save_dir else None
+    if save_dir is not None:
+        save_dir.mkdir(parents=True, exist_ok=True)
 
     for degradation in args.degradations:
         sigmas = args.noise_sigmas if degradation.lower() == "denoise" else [None]
@@ -281,6 +367,7 @@ def main() -> None:
             rows = _evaluate_group(
                 model, dataset, device, args.tile_size, args.tile_overlap,
                 args.crop_border, args.y_channel, args.sample_ratio, args.max_samples,
+                save_dir=save_dir, sigma=sigma,
             )
             if sigma is not None:
                 for row in rows:
@@ -290,7 +377,7 @@ def main() -> None:
 
     summary = _summarize(all_rows)
     for name, values in summary.items():
-        print(f"{name:>20s}  n={values['count']:>4d}  PSNR={values['psnr']:.3f}  SSIM={values['ssim']:.4f}")
+        print(f"{name:>22s}  n={values['count']:>4d}  PSNR={values['psnr']:.4f}  SSIM={values['ssim']:.5f}")
     payload = {"summary": summary, "samples": all_rows, "args": vars(args)}
     if args.output_json:
         path = Path(args.output_json)
