@@ -1,8 +1,3 @@
-"""Evaluate a ClearAIR checkpoint on the paper's AiOIR test layout.
-
-Reports RGB PSNR and SSIM grouped by benchmark plus the exact 5-column
-equal-weighted table mean used in Tables 2 and 3.
-"""
 
 from __future__ import annotations
 
