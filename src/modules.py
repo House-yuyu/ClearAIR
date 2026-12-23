@@ -1,4 +1,3 @@
-"""Resolution-invariant, zero-init residual conditioning modules for ClearAIR.
 
 Modules:
   1. IQAAdapter: LayerNorm(4096) -> Linear -> GELU -> Linear.
@@ -263,6 +262,5 @@ class DegradationAwareModule(nn.Module):
         return x + out
 
 
-# Backward-compatible aliases for existing imports.
 mask_average_pool = mask_average_pool_v2
 SemanticCrossAttention = TransposedSemanticCrossAttention
