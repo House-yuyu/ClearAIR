@@ -1,4 +1,5 @@
 
+"""
 Modules:
   1. IQAAdapter: LayerNorm(4096) -> Linear -> GELU -> Linear.
   2. QualityGuidanceModule (QGM): residual FiLM modulation with zero-init projection.
