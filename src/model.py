@@ -1,5 +1,3 @@
-"""Main ClearAIR model with frozen real or dummy auxiliary priors."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
