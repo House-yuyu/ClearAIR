@@ -103,13 +103,6 @@ Useful options:
 clearair-train --help
 ```
 
-Checkpoints contain the restoration model and trainable adapters, optimizer, scheduler, iteration, and model
-configuration. Frozen DeQA/SAM2/DA-CLIP weights are deliberately excluded. Resume a compatible run with:
-
-```bash
-clearair-train --data-root /path/to/aioir_data --resume checkpoints/three_deg/clearair_iter10000.pth
-```
-
 
 ## Pretrained Weights
 
