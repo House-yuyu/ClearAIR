@@ -18,10 +18,6 @@ class MLLMIQA(nn.Module):
     'quality level' token. Implementations differ across MLLMs, so we expose a
     single hook `_extract_quality_state(images, prompt_text)` that the user
     overrides to plug in their MLLM of choice.
-
-    The default `dummy=True` mode returns a lightweight frozen proxy embedding
-    so that the rest of the pipeline can be shape-tested without the heavy
-    MLLM. It is not a replacement for DeQA in paper-reproduction experiments.
     """
 
     DEFAULT_PROMPT = (
@@ -161,14 +157,6 @@ class SemanticGuidanceUnit(nn.Module):
 # 3) Task Identifier  (Section "Task Recognition")
 # ---------------------------------------------------------------------------
 class TaskIdentifier(nn.Module):
-    """
-    Wraps DA-CLIP to produce a 512-d content embedding F_c and a 512-d
-    degradation embedding F_d for each image (paper Eq. 10 surroundings).
-
-    Returns
-    -------
-    fc, fd : (B, 512), (B, 512)
-    """
 
     def __init__(
         self,
