@@ -24,7 +24,7 @@ This is the official PyTorch codes for the paper:
 :star: If ClearAIR is helpful to your images or projects, please help star this repo. Thank you! :point_left:
 
 
-## Status and scope
+## Overview
 
 ClearAIR follows the coarse-to-fine human-visual-perception order described in the paper:
 global quality assessment (**How**), semantic region awareness (**Where**), local degradation recognition
@@ -33,7 +33,7 @@ global quality assessment (**How**), semantic region awareness (**Where**), loca
 
 ## Installation
 
-Python 3.10+ and PyTorch 2.5.1+ are recommended for the real auxiliary stack. Use an isolated environment and
+Python 3.10+ and PyTorch 2.5.1+ are recommended. Use an isolated environment and
 install a PyTorch build appropriate for your CUDA runtime first:
 
 ```bash
@@ -78,11 +78,10 @@ python -m clearair.smoke_test --device cuda
 ## Training
 
 The defaults follow the paper's optimizer and crop settings: AdamW, learning rate `2e-4`, batch size `4`,
-and 300K iterations. Train with all three real frozen auxiliaries using:
+and 300K iterations. Train ClearAIR using:
 
 ```bash
 clearair-train \
-  --no-dummy-aux \
   --data-root /path/to/aioir_data \
   --degradations denoise dehaze derain \
   --save-dir checkpoints/three_deg \
@@ -92,12 +91,11 @@ clearair-train \
 DeQA is loaded in NF4 by default. On a multi-GPU machine the frozen models can be placed on a separate GPU:
 
 ```bash
-clearair-train --no-dummy-aux --device cuda:0 --aux-device cuda:1 \
+clearair-train --device cuda:0 --aux-device cuda:1 \
   --data-root /path/to/aioir_data --degradations denoise dehaze derain
 ```
 
-For the lightweight engineering path, omit `--no-dummy-aux`. Dummy checkpoints are not comparable with the
-paper. If one GPU cannot hold the paper batch size, reduce `--batch-size` or move auxiliaries to another GPU.
+If one GPU cannot hold the paper batch size, reduce `--batch-size` or move auxiliaries to another GPU.
 
 Useful options:
 
@@ -123,12 +121,10 @@ Pretrained weights are available via **Baidu Netdisk**:
 
 ## Inference
 
-The inference command accepts one image or a directory and pads images to a multiple of eight before
-restoration. Pass `--no-dummy-aux` when using the released checkpoint with the real auxiliary stack:
+The inference command accepts a single image or a directory of images:
 
 ```bash
 clearair-infer \
-  --no-dummy-aux \
   --checkpoint checkpoints/AIO-3D.pth \
   --input /path/to/degraded_images \
   --output outputs/restored \
@@ -142,18 +138,18 @@ Install the evaluation dependency (`pip install -e ".[evaluation]"`) and run who
 
 ```bash
 # Three-task (BSD68 sigma=15/25/50, Rain100L, SOTS-Outdoor)
-clearair-eval --no-dummy-aux --adair-protocol \
+clearair-eval --adair-protocol \
   --checkpoint checkpoints/AIO-3D.pth \
   --data-root /path/to/AiOIR --degradations denoise dehaze derain
 
 # Five-task (+ GoPro, LOLv1)
-clearair-eval --no-dummy-aux --adair-protocol \
+clearair-eval --adair-protocol \
   --checkpoint checkpoints/AIO-5D.pth \
   --data-root /path/to/AiOIR --degradations denoise dehaze derain deblur lowlight
 ```
 
 
-## Real auxiliary implementation
+## Frozen Visual Priors
 
 - **DeQA-Score-Mix3** is frozen and loaded in NF4. ClearAIR extracts the final 4096-dimensional prompt state
   that predicts the quality adjective, rather than reducing DeQA to a scalar score.

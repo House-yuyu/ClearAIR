@@ -49,7 +49,7 @@ class ClearAIRConfig:
     grad_checkpoint_highres: bool = False
 
     # Auxiliary backend settings
-    dummy_auxiliaries: bool = True
+    dummy_auxiliaries: bool = False
     auxiliary_device: str = "cuda"
     deqa_model_path: str = "pretrained/DeQA-Score-Mix3"
     deqa_load_in_4bit: bool = True

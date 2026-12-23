@@ -26,8 +26,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dummy-aux",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use the lightweight auxiliary stand-ins included in this repository (default: true).",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--aux-device", default=None)
     parser.add_argument("--deqa-model", default="pretrained/DeQA-Score-Mix3")

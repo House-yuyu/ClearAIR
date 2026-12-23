@@ -99,8 +99,8 @@ def parse_args():
     p.add_argument(
         "--dummy-aux",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Use lightweight stand-ins for DeQA/SAM2/DA-CLIP (default: true).",
+        default=False,
+        help=argparse.SUPPRESS,
     )
     p.add_argument("--aux-device", default=None, help="Device for frozen auxiliaries; defaults to --device.")
     p.add_argument("--deqa-model", default="pretrained/DeQA-Score-Mix3")

@@ -37,7 +37,7 @@ def parse_args() -> argparse.Namespace:
         "--dummy-aux",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Override the auxiliary mode saved in the checkpoint.",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument("--deqa-model", default=None)
     parser.add_argument("--deqa-4bit", action=argparse.BooleanOptionalAction, default=None)
@@ -91,7 +91,7 @@ def _load_model(args: argparse.Namespace, device: torch.device) -> ClearAIR:
     if args.dummy_aux is not None:
         cfg_kwargs["dummy_auxiliaries"] = args.dummy_aux
     else:
-        cfg_kwargs.setdefault("dummy_auxiliaries", True)
+        cfg_kwargs.setdefault("dummy_auxiliaries", False)
     if args.aux_device is not None:
         cfg_kwargs["auxiliary_device"] = args.aux_device
     elif not cfg_kwargs["dummy_auxiliaries"]:
