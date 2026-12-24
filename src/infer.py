@@ -87,14 +87,25 @@ def load_model(args: argparse.Namespace, device: torch.device) -> ClearAIR:
     return model.eval()
 
 
+def _output_path(path: Path, input_root: Path, output_dir: Path) -> Path:
+    if input_root.is_dir():
+        rel_parent = path.relative_to(input_root).parent
+        target = output_dir / rel_parent / f"{path.stem}.png"
+    else:
+        target = output_dir / f"{path.stem}.png"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
 def main() -> None:
     args = parse_args()
     device = torch.device(args.device if args.device != "cuda" or torch.cuda.is_available() else "cpu")
+    input_root = Path(args.input)
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     model = load_model(args, device)
-    paths = input_images(Path(args.input))
+    paths = input_images(input_root)
     if not paths:
         raise RuntimeError("No supported images were found under --input.")
 
@@ -108,7 +119,7 @@ def main() -> None:
             with torch.inference_mode():
                 restored = model(image).float().clamp(0, 1)[..., :height, :width]
 
-        target = output_dir / f"{path.stem}.png"
+        target = _output_path(path, input_root, output_dir)
         TF.to_pil_image(restored.squeeze(0).cpu()).save(target)
         print(f"[saved] {target}")
 

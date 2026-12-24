@@ -15,15 +15,25 @@ import torch.nn.functional as F
 from PIL import Image
 
 from clearair import AiOIRDataset, ClearAIR, ClearAIRConfig
+from clearair.dataset import ALLWEATHER_TEST_DATASETS, CDD11_SUBSETS
 
 _THREE_TASK_COLS = ("SOTS-Outdoor", "Rain100L", "bsd68_sigma15", "bsd68_sigma25", "bsd68_sigma50")
 _FIVE_TASK_COLS = ("SOTS-Outdoor", "Rain100L", "bsd68_sigma25", "GoPro", "LOLv1")
+_ALLWEATHER_COLS = ALLWEATHER_TEST_DATASETS
+_CDD11_COLS = CDD11_SUBSETS
+_CDD11_GROUPS = {
+    "single": _CDD11_COLS[0:4],
+    "double": _CDD11_COLS[4:9],
+    "triple": _CDD11_COLS[9:11],
+}
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", required=True)
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--benchmark", choices=("aioir", "allweather", "cdd11"), default=None)
+    parser.add_argument("--protocol", choices=("adair", "allweather", "cdd11"), default=None)
     parser.add_argument(
         "--degradations",
         nargs="+",
@@ -72,7 +82,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-samples", type=int, default=None)
     parser.add_argument("--crop-border", type=int, default=0)
-    parser.add_argument("--y-channel", action="store_true", help="Use luminance instead of RGB metrics.")
+    parser.add_argument("--y-channel", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--quantize-uint8", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument(
         "--save-dir",
         default=None,
@@ -161,17 +172,28 @@ def infer_tiled(model: ClearAIR, image: torch.Tensor, tile_size: int, overlap: i
     return output / weights.clamp_min(1)
 
 
-def _metric_arrays(pred: torch.Tensor, target: torch.Tensor, crop_border: int, y_channel: bool):
+def _metric_arrays(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    crop_border: int,
+    y_channel: bool,
+    quantize_uint8: bool = False,
+):
+    pred = pred.float().clamp(0, 1)
+    target = target.float().clamp(0, 1)
+    if quantize_uint8:
+        pred = torch.round(pred * 255.0) / 255.0
+        target = torch.round(target * 255.0) / 255.0
     if crop_border:
         if pred.shape[-2] <= 2 * crop_border or pred.shape[-1] <= 2 * crop_border:
             raise ValueError("crop-border is larger than the evaluated image")
         pred = pred[..., crop_border:-crop_border, crop_border:-crop_border]
         target = target[..., crop_border:-crop_border, crop_border:-crop_border]
     if y_channel:
-        weights = pred.new_tensor([0.299, 0.587, 0.114]).view(1, 3, 1, 1)
-        pred = (pred * weights).sum(dim=1, keepdim=True)
-        target = (target * weights).sum(dim=1, keepdim=True)
-    return pred.float().clamp(0, 1), target.float().clamp(0, 1)
+        weights = pred.new_tensor([65.481, 128.553, 24.966]).view(1, 3, 1, 1) / 255.0
+        pred = ((pred * weights).sum(dim=1, keepdim=True) + 16.0 / 255.0).clamp(0.0, 1.0)
+        target = ((target * weights).sum(dim=1, keepdim=True) + 16.0 / 255.0).clamp(0.0, 1.0)
+    return pred, target
 
 
 def _metrics_rgb(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, float]:
@@ -187,7 +209,12 @@ def _metrics_rgb(pred: torch.Tensor, target: torch.Tensor) -> tuple[float, float
     else:
         channel_axis = -1
     psnr_val = float(peak_signal_noise_ratio(target_np, pred_np, data_range=1.0))
-    ssim_val = float(structural_similarity(target_np, pred_np, data_range=1.0, channel_axis=channel_axis))
+    win_size = 11 if min(pred_np.shape[:2]) >= 11 else None
+    ssim_val = float(
+        structural_similarity(
+            target_np, pred_np, data_range=1.0, channel_axis=channel_axis, win_size=win_size
+        )
+    )
     return psnr_val, ssim_val
 
 
@@ -213,6 +240,7 @@ def _evaluate_group(
     max_samples: int | None,
     save_dir: Path | None = None,
     sigma: int | None = None,
+    quantize_uint8: bool = False,
 ) -> list[dict]:
     if not 0 < sample_ratio <= 1:
         raise ValueError("sample-ratio must satisfy 0 < ratio <= 1")
@@ -226,7 +254,7 @@ def _evaluate_group(
     else:
         indices = [index * len(dataset) // sample_count for index in range(sample_count)]
 
-    stems = [(s.input_path or s.target_path).stem for s in dataset.samples]
+    stems = [(s.dataset, (s.input_path or s.target_path).stem) for s in dataset.samples]
     has_unique_stems = len(stems) == len(set(stems))
     used_filenames: dict[Path, set[str]] = defaultdict(set)
 
@@ -235,9 +263,9 @@ def _evaluate_group(
         sample = dataset[index]
         lq = sample["lq"].unsqueeze(0).to(device)
         gt = sample["gt"].unsqueeze(0).to(device)
-        pred = infer_tiled(model, lq, tile_size, tile_overlap)
-        pred, gt = _metric_arrays(pred, gt, crop_border, y_channel)
-        psnr_val, ssim_val = _metrics_rgb(pred, gt)
+        pred_rgb = infer_tiled(model, lq, tile_size, tile_overlap)
+        pred, gt_m = _metric_arrays(pred_rgb, gt, crop_border, y_channel, quantize_uint8=quantize_uint8)
+        psnr_val, ssim_val = _metrics_rgb(pred, gt_m)
         row = {
             "dataset": sample["dataset"],
             "degradation": sample["deg"],
@@ -254,7 +282,7 @@ def _evaluate_group(
             if filename in used_filenames[out_dir]:
                 filename = f"{index:04d}_{src_path.stem}.png"
             used_filenames[out_dir].add(filename)
-            rgb_np = pred.squeeze(0).permute(1, 2, 0).mul(255.0).round().to(torch.uint8).cpu().numpy()
+            rgb_np = pred_rgb.float().clamp(0, 1).squeeze(0).permute(1, 2, 0).mul(255.0).round().to(torch.uint8).cpu().numpy()
             Image.fromarray(rgb_np).save(out_dir / filename)
             row["filename"] = filename
         rows.append(row)
@@ -290,6 +318,29 @@ def _summarize(rows: Iterable[dict]) -> dict:
             "ssim": math.fsum(result[col]["ssim"] for col in cols) / 5.0,
             "columns": list(cols),
         }
+    if all(col in result for col in _ALLWEATHER_COLS):
+        cols = _ALLWEATHER_COLS
+        result["TableMean_4Col"] = {
+            "count": sum(result[col]["count"] for col in cols),
+            "psnr": math.fsum(result[col]["psnr"] for col in cols) / 4.0,
+            "ssim": math.fsum(result[col]["ssim"] for col in cols) / 4.0,
+            "columns": list(cols),
+        }
+    if all(col in result for col in _CDD11_COLS):
+        for gname, gcols in _CDD11_GROUPS.items():
+            result[f"Group_{gname}"] = {
+                "count": sum(result[col]["count"] for col in gcols),
+                "psnr": math.fsum(result[col]["psnr"] for col in gcols) / len(gcols),
+                "ssim": math.fsum(result[col]["ssim"] for col in gcols) / len(gcols),
+                "columns": list(gcols),
+            }
+        cols = _CDD11_COLS
+        result["TableMean_11Sub"] = {
+            "count": sum(result[col]["count"] for col in cols),
+            "psnr": math.fsum(result[col]["psnr"] for col in cols) / len(cols),
+            "ssim": math.fsum(result[col]["ssim"] for col in cols) / len(cols),
+            "columns": list(cols),
+        }
     if all_rows := [row for values in grouped.values() for row in values]:
         result["Average_ImageWeighted"] = {
             "count": len(all_rows),
@@ -301,6 +352,28 @@ def _summarize(rows: Iterable[dict]) -> dict:
 
 def main() -> None:
     args = parse_args()
+    if args.adair_protocol and args.protocol is None:
+        args.protocol = "adair"
+    if args.protocol == "adair":
+        args.adair_protocol = True
+    benchmark = args.benchmark or (
+        args.protocol if args.protocol in {"allweather", "cdd11"} else "aioir"
+    )
+    if args.protocol in {"allweather", "cdd11"}:
+        if args.crop_border:
+            raise ValueError(f"{args.protocol} protocol uses crop_border=0.")
+        args.tile_size = 0
+        args.tile_overlap = 0
+        if args.y_channel is None:
+            args.y_channel = args.protocol == "allweather"
+        if args.quantize_uint8 is None:
+            args.quantize_uint8 = True
+    else:
+        if args.y_channel is None:
+            args.y_channel = False
+        if args.quantize_uint8 is None:
+            args.quantize_uint8 = False
+
     if args.adair_protocol:
         if args.sample_ratio != 1.0 or args.max_samples is not None:
             raise ValueError("AdaIR protocol evaluates every image; omit sample-ratio and max-samples.")
@@ -340,35 +413,62 @@ def main() -> None:
     if save_dir is not None:
         save_dir.mkdir(parents=True, exist_ok=True)
 
-    for degradation in args.degradations:
-        sigmas = args.noise_sigmas if degradation.lower() == "denoise" else [None]
-        for sigma in sigmas:
-            dataset = AiOIRDataset(
-                root=args.data_root,
-                degradations=[degradation],
-                train=False,
-                paper_layout=args.paper_layout,
-                noise_sigmas=args.noise_sigmas if sigma is None else [sigma],
-                noise_seed=args.seed,
-                adair_test_protocol=args.adair_protocol,
-            )
-            if requested_benchmarks is not None:
-                dataset.samples = [
-                    sample for sample in dataset.samples
-                    if sample.dataset.casefold() in requested_benchmarks
-                ]
-                if not dataset.samples:
-                    continue
+    if benchmark in {"allweather", "cdd11"}:
+        dataset = AiOIRDataset(
+            root=args.data_root,
+            degradations=args.dataset_names,
+            train=False,
+            benchmark=benchmark,
+        )
+        if requested_benchmarks is not None:
+            dataset.samples = [
+                sample for sample in dataset.samples
+                if sample.dataset.casefold() in requested_benchmarks
+            ]
+        if not dataset.samples:
+            raise RuntimeError(f"No matching test samples found for benchmark={benchmark}.")
+        by_ds: dict[str, list] = defaultdict(list)
+        for sample in dataset.samples:
+            by_ds[sample.dataset].append(sample)
+        for ds_name, ds_samples in by_ds.items():
+            dataset.samples = ds_samples
             rows = _evaluate_group(
                 model, dataset, device, args.tile_size, args.tile_overlap,
                 args.crop_border, args.y_channel, args.sample_ratio, args.max_samples,
-                save_dir=save_dir, sigma=sigma,
+                save_dir=save_dir, sigma=None, quantize_uint8=args.quantize_uint8,
             )
-            if sigma is not None:
-                for row in rows:
-                    row["sigma"] = sigma
-                    row["dataset"] = f"{row['dataset']}_sigma{sigma}"
             all_rows.extend(rows)
+    else:
+        for degradation in args.degradations:
+            sigmas = args.noise_sigmas if degradation.lower() == "denoise" else [None]
+            for sigma in sigmas:
+                dataset = AiOIRDataset(
+                    root=args.data_root,
+                    degradations=[degradation],
+                    train=False,
+                    paper_layout=args.paper_layout,
+                    noise_sigmas=args.noise_sigmas if sigma is None else [sigma],
+                    noise_seed=args.seed,
+                    adair_test_protocol=args.adair_protocol,
+                    benchmark="aioir",
+                )
+                if requested_benchmarks is not None:
+                    dataset.samples = [
+                        sample for sample in dataset.samples
+                        if sample.dataset.casefold() in requested_benchmarks
+                    ]
+                    if not dataset.samples:
+                        continue
+                rows = _evaluate_group(
+                    model, dataset, device, args.tile_size, args.tile_overlap,
+                    args.crop_border, args.y_channel, args.sample_ratio, args.max_samples,
+                    save_dir=save_dir, sigma=sigma, quantize_uint8=args.quantize_uint8,
+                )
+                if sigma is not None:
+                    for row in rows:
+                        row["sigma"] = sigma
+                        row["dataset"] = f"{row['dataset']}_sigma{sigma}"
+                all_rows.extend(rows)
 
     summary = _summarize(all_rows)
     for name, values in summary.items():

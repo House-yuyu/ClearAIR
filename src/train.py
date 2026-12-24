@@ -8,6 +8,7 @@ from contextlib import nullcontext
 import math
 import os
 import random
+import sys
 import time
 from pathlib import Path
 
@@ -34,6 +35,7 @@ from clearair import (
 def parse_args():
     p = argparse.ArgumentParser()
     p.add_argument("--data-root", type=str, required=True)
+    p.add_argument("--benchmark", choices=("aioir", "allweather", "cdd11"), default="aioir")
     p.add_argument(
         "--degradations",
         nargs="+",
@@ -212,9 +214,14 @@ def main():
     autocast_dtype = {"fp32": None, "bf16": torch.bfloat16, "fp16": torch.float16}[args.precision]
 
     # ---- data --------------------------------------------------------
+    degradations = (
+        None
+        if args.benchmark != "aioir" and "--degradations" not in sys.argv
+        else args.degradations
+    )
     train_set = AiOIRDataset(
         root=args.data_root,
-        degradations=args.degradations,
+        degradations=degradations,
         patch_size=args.patch_size,
         train=True,
         paper_layout=args.paper_layout,
@@ -222,11 +229,13 @@ def main():
         sampling_profile=args.sampling_profile,
         source_subset_modulo=args.source_subset_modulo,
         source_subset_index=args.source_subset_index,
+        benchmark=args.benchmark,
     )
     if is_main:
         counts = dict(sorted(Counter(sample.degradation for sample in train_set.samples).items()))
+        label = degradations if degradations is not None else list(counts.keys())
         print(
-            f"[data] {len(train_set)} training pairs across {args.degradations}; "
+            f"[data] benchmark={args.benchmark} {len(train_set)} training pairs across {label}; "
             f"sampling={args.sampling_profile}; source-subset="
             f"{args.source_subset_index}/{args.source_subset_modulo}; counts={counts}"
         )

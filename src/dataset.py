@@ -14,6 +14,31 @@ from PIL import Image
 
 
 _IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
+ALLWEATHER_TEST_DATASETS = (
+    "Snow100K-S",
+    "Snow100K-L",
+    "Outdoor-Rain-Test1",
+    "RainDrop-test_a",
+)
+_ALLWEATHER_ALIASES = {
+    "Snow100K-S": ("Snow100K-S", "Snow100k-S"),
+    "Snow100K-L": ("Snow100K-L", "Snow100k-L"),
+    "Outdoor-Rain-Test1": ("Outdoor-Rain-Test1", "Outdoor-Rain", "Test1"),
+    "RainDrop-test_a": ("RainDrop-test_a", "RainDrop", "test_a"),
+}
+CDD11_SUBSETS = (
+    "low",
+    "haze",
+    "rain",
+    "snow",
+    "low_haze",
+    "low_rain",
+    "low_snow",
+    "haze_rain",
+    "haze_snow",
+    "low_haze_rain",
+    "low_haze_snow",
+)
 
 
 def adair_center_crop_to_multiple(image: np.ndarray, base: int = 16) -> np.ndarray:
@@ -198,13 +223,128 @@ def _paper_test_samples(root: Path, degradations: Sequence[str]) -> list[_Sample
     return samples
 
 
+def _find_subdir(parent: Path, candidates: Sequence[str]) -> Optional[Path]:
+    for name in candidates:
+        cand = parent / name
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _classify_allweather_train_task(filename: str) -> str:
+    name = filename.lower()
+    if name.endswith(".jpg") or name.endswith(".jpeg"):
+        return "snow"
+    if name.startswith("im_"):
+        return "outdoor_rain"
+    return "raindrop"
+
+
+def _allweather_train_samples(root: Path) -> list[_Sample]:
+    base = None
+    gt_dir = None
+    for cand in (root / "train" / "allweather", root / "allweather", root):
+        found_gt = _find_subdir(cand, ("gt", "target", "clean", "clear"))
+        if (cand / "input").is_dir() and found_gt is not None:
+            base = cand
+            gt_dir = found_gt
+            break
+    if base is None or gt_dir is None:
+        raise FileNotFoundError(
+            f"Could not find All-Weather train folders (input + gt/target) under {root}."
+        )
+    in_dir = base / "input"
+    split_txt = root / "splits" / "allweather_train.txt"
+    if split_txt.is_file():
+        names = [ln.strip() for ln in split_txt.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    else:
+        names = sorted(p.name for p in in_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMG_EXT)
+    samples: list[_Sample] = []
+    for name in names:
+        inp = in_dir / name
+        gt = gt_dir / name
+        if not inp.is_file() or not gt.is_file():
+            raise FileNotFoundError(f"Missing All-Weather train pair: {inp} / {gt}")
+        samples.append(_Sample(inp, gt, _classify_allweather_train_task(name), "AllWeather"))
+    if not samples:
+        raise RuntimeError(f"No All-Weather train samples found under {base}.")
+    return samples
+
+
+def _allweather_test_samples(root: Path, benchmarks: Optional[Sequence[str]] = None) -> list[_Sample]:
+    test_root = root / "test" if (root / "test").is_dir() else root
+    selected = list(ALLWEATHER_TEST_DATASETS)
+    if benchmarks:
+        req = {b.casefold() for b in benchmarks}
+        selected = [
+            canonical for canonical in ALLWEATHER_TEST_DATASETS
+            if canonical.casefold() in req
+            or any(alias.casefold() in req for alias in _ALLWEATHER_ALIASES[canonical])
+        ]
+    samples: list[_Sample] = []
+    for canonical in selected:
+        ds_dir = _find_subdir(test_root, _ALLWEATHER_ALIASES[canonical])
+        if ds_dir is None:
+            raise FileNotFoundError(f"Missing All-Weather test folder for '{canonical}' under {test_root}.")
+        in_dir = ds_dir / "input"
+        gt_dir = _find_subdir(ds_dir, ("gt", "target", "clean", "clear"))
+        if not in_dir.is_dir() or gt_dir is None:
+            raise FileNotFoundError(f"Missing input/gt folders under {ds_dir}.")
+        split_txt = root / "splits" / f"{canonical}.txt"
+        if split_txt.is_file():
+            names = [ln.strip() for ln in split_txt.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        else:
+            names = sorted(p.name for p in in_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMG_EXT)
+        for name in names:
+            inp = in_dir / name
+            gt = gt_dir / name
+            if not inp.is_file() or not gt.is_file():
+                raise FileNotFoundError(f"Missing All-Weather test pair: {inp} / {gt}")
+            samples.append(_Sample(inp, gt, canonical.lower(), canonical))
+    if not samples:
+        raise RuntimeError(f"No All-Weather test samples found under {test_root}.")
+    return samples
+
+
+def _cdd11_samples(root: Path, train: bool, subsets: Optional[Sequence[str]] = None) -> list[_Sample]:
+    split_name = "train" if train else "test"
+    if (root / split_name / "clear").is_dir():
+        split_root = root / split_name
+    elif (root / "clear").is_dir():
+        split_root = root
+    else:
+        raise FileNotFoundError(f"Missing CDD-11 'clear' folder under {root / split_name} or {root}.")
+    clear_dir = split_root / "clear"
+    selected = list(CDD11_SUBSETS)
+    if subsets:
+        req = {s.casefold() for s in subsets}
+        selected = [s for s in CDD11_SUBSETS if s.casefold() in req]
+    samples: list[_Sample] = []
+    for subset in selected:
+        sub_dir = split_root / subset
+        if not sub_dir.is_dir():
+            raise FileNotFoundError(f"Missing CDD-11 subset folder: {sub_dir}")
+        names = sorted(p.name for p in sub_dir.iterdir() if p.is_file() and p.suffix.lower() in _IMG_EXT)
+        if not names:
+            raise RuntimeError(f"Empty CDD-11 subset folder: {sub_dir}")
+        for name in names:
+            inp = sub_dir / name
+            gt = clear_dir / name
+            if not gt.is_file():
+                raise FileNotFoundError(f"Missing CDD-11 clear target for {inp}: {gt}")
+            samples.append(_Sample(inp, gt, subset, subset))
+    if not samples:
+        raise RuntimeError(f"No CDD-11 samples found under {split_root}.")
+    return samples
+
+
 class AiOIRDataset(Dataset):
     """A generic or paper-layout All-in-One image restoration dataset."""
 
     def __init__(
         self,
         root: str,
-        degradations: List[str],
+        degradations: Optional[Sequence[str]] = None,
         patch_size: int = 256,
         train: bool = True,
         paper_layout: bool = False,
@@ -214,6 +354,7 @@ class AiOIRDataset(Dataset):
         sampling_profile: str = "natural",
         source_subset_modulo: int = 1,
         source_subset_index: int = 0,
+        benchmark: str = "aioir",
     ):
         super().__init__()
         self.root = Path(root)
@@ -225,22 +366,34 @@ class AiOIRDataset(Dataset):
         self.sampling_profile = sampling_profile
         self.source_subset_modulo = source_subset_modulo
         self.source_subset_index = source_subset_index
+        self.benchmark = benchmark.lower()
+        if self.benchmark not in {"aioir", "allweather", "cdd11"}:
+            raise ValueError(f"Unsupported benchmark: {benchmark!r}")
         self.noise_sigmas = tuple(int(sigma) for sigma in noise_sigmas)
         if not self.noise_sigmas or any(sigma <= 0 for sigma in self.noise_sigmas):
             raise ValueError("noise_sigmas must contain positive values.")
-        if paper_layout:
+        if self.benchmark == "allweather":
             self.samples = (
-                _paper_train_samples(
-                    self.root,
-                    degradations,
-                    sampling_profile,
-                    source_subset_modulo,
-                    source_subset_index,
-                )
-                if train else _paper_test_samples(self.root, degradations)
+                _allweather_train_samples(self.root)
+                if train else _allweather_test_samples(self.root, degradations)
             )
+        elif self.benchmark == "cdd11":
+            self.samples = _cdd11_samples(self.root, train=train, subsets=degradations)
         else:
-            self.samples = self._generic_samples(degradations)
+            deg_list = list(degradations) if degradations is not None else ["denoise", "dehaze", "derain"]
+            if paper_layout:
+                self.samples = (
+                    _paper_train_samples(
+                        self.root,
+                        deg_list,
+                        sampling_profile,
+                        source_subset_modulo,
+                        source_subset_index,
+                    )
+                    if train else _paper_test_samples(self.root, deg_list)
+                )
+            else:
+                self.samples = self._generic_samples(deg_list)
         if not self.samples:
             raise RuntimeError(f"No paired samples found under {self.root}.")
         self.to_tensor = transforms.ToTensor()

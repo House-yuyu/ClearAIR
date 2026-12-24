@@ -86,6 +86,18 @@ clearair-train \
   --degradations denoise dehaze derain \
   --save-dir checkpoints/three_deg \
   --device cuda
+
+clearair-train \
+  --benchmark allweather \
+  --data-root /path/to/AllWeather \
+  --save-dir checkpoints/allweather \
+  --device cuda
+
+clearair-train \
+  --benchmark cdd11 \
+  --data-root /path/to/CDD-11 \
+  --save-dir checkpoints/cdd11 \
+  --device cuda
 ```
 
 DeQA is loaded in NF4 by default. On a multi-GPU machine the frozen models can be placed on a separate GPU:
@@ -110,6 +122,13 @@ Pretrained weights are available via **Baidu Netdisk**:
 
 - **Baidu Netdisk:** [Download](https://pan.baidu.com/s/1Mv5o0KPOjlMB-MhF4HcYtQ)
 - **Extraction code:** 96q7
+
+| Checkpoint | Setting |
+|---|---|
+| `checkpoints/AIO-3D.pth` | Three-task (Denoise, Dehaze, Derain) |
+| `checkpoints/AIO-5D.pth` | Five-task (+ Deblur, Low-light) |
+| `checkpoints/AIO-AW.pth` | All-Weather (Snow100K-S/L, Outdoor-Rain, RainDrop) |
+| `checkpoints/AIO-CDD11.pth` | CDD-11 (11 composite degradations) |
 
 
 ## Inference
@@ -139,6 +158,16 @@ clearair-eval --adair-protocol \
 clearair-eval --adair-protocol \
   --checkpoint checkpoints/AIO-5D.pth \
   --data-root /path/to/AiOIR --degradations denoise dehaze derain deblur lowlight
+
+# All-Weather (Snow100K-S/L, Outdoor-Rain, RainDrop)
+clearair-eval --protocol allweather \
+  --checkpoint checkpoints/AIO-AW.pth \
+  --data-root /path/to/AllWeather
+
+# CDD-11
+clearair-eval --protocol cdd11 \
+  --checkpoint checkpoints/AIO-CDD11.pth \
+  --data-root /path/to/CDD-11
 ```
 
 
