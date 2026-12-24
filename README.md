@@ -19,9 +19,24 @@ This is the official PyTorch codes for the paper:
 ><sup>1</sup>Wuhan University, <sup>2</sup>Guangdong University of Technology, <sup>3</sup>Horizon Robotics<br>
 ><sup>📧</sup>Corresponding author.
 
-![teaser_img](fig/model.png)
+![motivation_img](fig/motivation.png)
 
 :star: If ClearAIR is helpful to your images or projects, please help star this repo. Thank you! :point_left:
+
+<div align="center">
+<table>
+  <tr>
+    <td align="center"><img src="fig/demo_dehaze.gif" width="270"/><br/><sub><b>Dehazing</b></sub></td>
+    <td align="center"><img src="fig/demo_derain.gif" width="270"/><br/><sub><b>Heavy Rain &amp; Haze</b></sub></td>
+    <td align="center"><img src="fig/demo_desnow.gif" width="270"/><br/><sub><b>Desnowing</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="fig/demo_raindrop.gif" width="270"/><br/><sub><b>Raindrop Removal</b></sub></td>
+    <td align="center"><img src="fig/demo_lowlight.gif" width="270"/><br/><sub><b>Low-Light Enhancement</b></sub></td>
+    <td align="center"><img src="fig/demo_composite.gif" width="270"/><br/><sub><b>Composite (Low + Haze + Snow)</b></sub></td>
+  </tr>
+</table>
+</div>
 
 
 ## Overview
@@ -29,6 +44,8 @@ This is the official PyTorch codes for the paper:
 ClearAIR follows the coarse-to-fine human-visual-perception order described in the paper:
 global quality assessment (**How**), semantic region awareness (**Where**), local degradation recognition
 (**What**), then internal-clue reuse for fine details.
+
+![model_img](fig/model.png)
 
 
 ## Installation
@@ -123,13 +140,6 @@ Pretrained weights are available via **Baidu Netdisk**:
 - **Baidu Netdisk:** [Download](https://pan.baidu.com/s/1Mv5o0KPOjlMB-MhF4HcYtQ)
 - **Extraction code:** 96q7
 
-| Checkpoint | Setting |
-|---|---|
-| `checkpoints/AIO-3D.pth` | Three-task (Denoise, Dehaze, Derain) |
-| `checkpoints/AIO-5D.pth` | Five-task (+ Deblur, Low-light) |
-| `checkpoints/AIO-AW.pth` | All-Weather (Snow100K-S/L, Outdoor-Rain, RainDrop) |
-| `checkpoints/AIO-CDD11.pth` | CDD-11 (11 composite degradations) |
-
 
 ## Inference
 
@@ -173,16 +183,11 @@ clearair-eval --protocol cdd11 \
 
 ## Frozen Visual Priors
 
-- **DeQA-Score-Mix3** is frozen and loaded in NF4. ClearAIR extracts the final 4096-dimensional prompt state
-  that predicts the quality adjective, rather than reducing DeQA to a scalar score.
-- **SAM2.1 Hiera-Tiny** uses Meta's official automatic mask generator. A 4x4 point grid produces candidates,
-  ranked masks are truncated/padded to the configured 16 semantic regions, and mask dropout is applied in
-  training.
-- **DA-CLIP ViT-B/32** returns normalized 512-dimensional content and degradation embeddings from the
-  official controlled OpenCLIP implementation.
+- **DeQA** (`DeQA-Score-Mix3`) provides global quality embeddings for overall assessment.
+- **SAM2** (`SAM2.1 Hiera-Tiny`) generates region-level semantic masks with training-time mask dropout.
+- **DA-CLIP** (`ViT-B/32`) extracts content and degradation embeddings for task recognition.
 
-All three models run under `torch.inference_mode()` and stay outside the ClearAIR module state dict. Their
-outputs are cloned at the frozen/trainable boundary so the small ClearAIR adapters can backpropagate safely.
+All three priors remain frozen and excluded from the released ClearAIR checkpoints.
 
 
 ## License
